@@ -1,43 +1,83 @@
 package sunvoxgo
 
-// type FutureError struct {
-// 	errChan chan error
-// 	error
-// 	errorReturned bool
-// }
+import (
+	"math/rand"
+)
 
-// func newFutureError() *FutureError {
-// 	return &FutureError{
-// 		errChan: make(chan error, 1),
-// 	}
-// }
+// Represents an action to be taken at an undetermined time in the future.
+// Commands given to the Sunvox engine are issued through goroutines so as not to stall the calling thread,
+// returning Futures to optionally retrieve the result or error associated with a command.
+type Future struct {
+	function func() any
+	finished bool
 
-// var ErrorFunctionHasNotReturned = errors.New("function has not returned")
+	resultChan chan any
+	result     any
+}
 
-// func (e *FutureError) Error() error {
+func newFuture(f func() any) *Future {
+	return &Future{
+		resultChan: make(chan any, 1),
+		function:   f,
+	}
+}
 
-// 	if len(e.errChan) > 0 {
-// 		e.error = <-e.errChan
-// 		e.errorReturned = true
-// 	}
+func (f *Future) Error() error {
 
-// 	if e.errorReturned {
-// 		return e.error
-// 	}
+	f.getResultChannelValue()
 
-// 	return ErrorFunctionHasNotReturned
-// }
+	if err, ok := f.result.(error); f.finished && ok {
+		return err
+	}
+
+	return nil
+}
+
+func (f *Future) Result() any {
+
+	f.getResultChannelValue()
+
+	if res, ok := f.result.(error); f.finished && !ok {
+		return res
+	}
+
+	return nil
+}
+
+func (f *Future) Finished() bool {
+
+	f.getResultChannelValue()
+
+	return f.finished
+}
+
+func (f *Future) getResultChannelValue() {
+	if len(f.resultChan) > 0 {
+		f.result = <-f.resultChan
+		f.finished = true
+	}
+}
+
+func (f *Future) WaitToFinish() {
+	for {
+		f.getResultChannelValue()
+		if f.finished {
+			return
+		}
+		// time.Sleep(time.Millisecond / 10)
+	}
+}
 
 type VolumeFade struct {
 	startVolume float32
 	endVolume   float32
 	duration    float32
 
-	Channel *SunvoxChannel
+	Channel *Channel
 	percent float32
 }
 
-func NewVolumeFade(start, end, seconds float32, channel *SunvoxChannel) *VolumeFade {
+func NewVolumeFade(start, end, seconds float32, channel *Channel) *VolumeFade {
 
 	if start < 0 {
 		start, _ = channel.Volume()
@@ -90,13 +130,13 @@ type ControllerFade struct {
 	end      int
 	duration float32
 
-	Module     *SunvoxModule
+	Module     *Module
 	Controller int
 
 	percent float32
 }
 
-func NewControllerFade(start, end int, seconds float32, module *SunvoxModule, controller int) *ControllerFade {
+func NewControllerFade(start, end int, seconds float32, module *Module, controller int) *ControllerFade {
 
 	if start < 0 {
 		v, _ := module.ControllerValue(controller)
@@ -146,6 +186,10 @@ func (f *ControllerFade) Update(dt float32) (int, bool) {
 // cache is used to cache some relevant properties (pattern line number, for example) so we don't have to call the sunvox function to get that function unless it's necessary.
 type cache map[int]map[string]any
 
+func newCache() cache {
+	return cache{}
+}
+
 func (c *cache) Get(index int, accessor string) any {
 
 	if !cacheData {
@@ -170,8 +214,24 @@ func (c *cache) Set(index int, accessor string, value any) {
 	(*c)[index][accessor] = value
 }
 
-var patternCache = cache{}
+func (c *cache) Clear() {
+	clear((*c))
+}
+
+func (c *cache) Delete(index int) {
+	clear((*c)[index])
+}
 
 // When enabled, some data will be cached when retrieved. This is good for performance, but I'll need to either make it possible to disable / invalidate the cache, or invalidate
 // the cache when making some function calls, like modifying pattern size.
 var cacheData = true
+
+const values = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+func randomString(length int) string {
+	out := []byte{}
+	for i := 0; i < length; i++ {
+		out = append(out, values[rand.Intn(len(values))])
+	}
+	return string(out)
+}

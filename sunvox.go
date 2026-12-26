@@ -6,13 +6,16 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/solarlune/sunvoxgo/lib"
 )
 
 const (
@@ -61,7 +64,7 @@ func (i *InitConfig) WithBuffer(bufferSize int) *InitConfig {
 	return i
 }
 
-// The audio driver to be used; can be something like pulse on Linux, dsound, mmsound, asio, or maybe sdl on Windows?
+// The audio driver to be used; can be something like pulse or alsa on Linux, dsound, mmsound, asio, or maybe sdl on Windows?
 func (i *InitConfig) WithAudioDriver(driverName string) *InitConfig {
 	if len(i.ExtraString) > 0 {
 		i.ExtraString += "|"
@@ -210,8 +213,9 @@ var getPatternY func(slotNum, patternNum int) int32          // Y coordinate of 
 var getPatternTrackCount func(slotNum, patternNum int) int32 // Number of tracks in the pattern
 var getPatternLineCount func(slotNum, patternNum int) int32  // Number of lines in the pattern
 var getPatternName func(slotNum, patternNum int) string
+var setPatternName func(slotNum, patternNum int, name string) int
 var setPatternMute func(slotNum, patternNum, muted int32) int32
-var getPatternData func(slotNum, patternNum int) *SunvoxPatternNoteData
+var getPatternData func(slotNum, patternNum int) *PatternNoteData
 
 // Module functions
 
@@ -247,42 +251,48 @@ var setModuleCtlValue func(slotNum, moduleNum, ctlNum, val, scaled int) int32
 var setEventT func(slotNum, set int, timestamp uint32) int32
 var sendEvent func(slotNum, trackNum, note, vel, module, ctl, ctlVal int) int32
 
-// SunvoxEngine represents the Sunvox music playback engine, and is mainly a collection of channels,
+// Engine represents the Sunvox music playback engine, and is mainly a collection of channels,
 // into which projects can be instantiated or loaded and played back live.
-type SunvoxEngine struct {
+type Engine struct {
 	Initialized   bool
 	MajorVersion  int
 	MinorVersion  int
 	MinorVersion2 int
 
 	// channelIndex int
-	channels map[int]*SunvoxChannel // A map of channel indices to SunvoxChannels, on which one can playback audio.
+	channels []*Channel // A map of channel indices to Slots, on which one can playback audio.
+	libPath  string
 }
 
-var engine = &SunvoxEngine{
-	channels: map[int]*SunvoxChannel{},
+var engine = &Engine{
+	channels: make([]*Channel, 16),
 }
 
-// Engine returns the running Sunvox instance; each process can run only one.
-func Engine() *SunvoxEngine {
-	return engine
+// Initializes the Engine using the packaged sunvox dynamic library fileset.
+// config is an InitConfig object that controls how the engine is initialized.
+func Init(config *InitConfig) (*Engine, error) {
+	return InitFromFile("", config)
 }
 
-// Init initializes the SunvoxEngine using the passed shared library filepath.
+// InitFromFile initializes the Engine using the passed shared library filepath.
 // The path is, by default, relative to the executable, in the current working directory.
 // config is an InitConfig object that controls how the engine is initialized.
-// The function automatically loads libraries using the OS and architecture hierarchy from the original
-// DLL / library download.
-func (e *SunvoxEngine) Init(libraryPath string, config *InitConfig) error {
+func InitFromFile(libraryPath string, config *InitConfig) (*Engine, error) {
+
+	if libraryPath == "" {
+		lf := lib.Load()
+		libraryPath = lf.Filepath
+		defer lf.Unload() // Defer to unload after initialization
+	}
 
 	// If already initialized, return nothing; it can only be running once per process
-	if e.Initialized {
-		return nil
+	if engine.Initialized {
+		return engine, nil
 	}
 
 	lib, err := loadLibrary(libraryPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	purego.RegisterLibFunc(&initEngine, lib, "sv_init")
@@ -326,6 +336,7 @@ func (e *SunvoxEngine) Init(libraryPath string, config *InitConfig) error {
 	purego.RegisterLibFunc(&getPatternTrackCount, lib, "sv_get_pattern_tracks")
 	purego.RegisterLibFunc(&getPatternLineCount, lib, "sv_get_pattern_lines")
 	purego.RegisterLibFunc(&getPatternName, lib, "sv_get_pattern_name")
+	purego.RegisterLibFunc(&setPatternName, lib, "sv_set_pattern_name")
 	purego.RegisterLibFunc(&setPatternMute, lib, "sv_pattern_mute")
 
 	purego.RegisterLibFunc(&getNumberOfModuleSlots, lib, "sv_get_number_of_modules")
@@ -360,8 +371,8 @@ func (e *SunvoxEngine) Init(libraryPath string, config *InitConfig) error {
 
 	ver := initEngine(extras, sampleRate, flags)
 	if ver < 0 {
-		e.Initialized = false
-		return errors.New("error in initializing:" + strconv.Itoa(int(ver)))
+		engine.Initialized = false
+		return nil, errors.New("error in initializing:" + strconv.Itoa(int(ver)))
 	}
 
 	// ver = 67846 // 0x010906 for v1.9.6.
@@ -374,73 +385,23 @@ func (e *SunvoxEngine) Init(libraryPath string, config *InitConfig) error {
 	minor1 := (ver >> 8) & 255
 	minor2 := (ver) & 255
 
-	e.MajorVersion = int(major)
-	e.MinorVersion = int(minor1)
-	e.MinorVersion2 = int(minor2)
+	engine.MajorVersion = int(major)
+	engine.MinorVersion = int(minor1)
+	engine.MinorVersion2 = int(minor2)
 
-	e.Initialized = true
+	engine.Initialized = true
 
-	return nil
+	engine.libPath = libraryPath
 
-}
+	return engine, nil
 
-// InitFromDirectory loads the SunvoxEngine using shared libraries in the base directory path given.
-// The path is, by default, relative to the executable, in the current working directory.
-// config is an InitConfig object that controls how the engine is initialized.
-// The function automatically loads libraries using the OS and architecture folder hierarchy from the original
-// DLL / library download.
-func (e *SunvoxEngine) InitFromDirectory(libraryBaseDirectoryPath string, config *InitConfig) error {
-
-	if e.Initialized {
-		return nil
-	}
-
-	osFolder := ""
-
-	switch runtime.GOOS {
-	case "darwin":
-		osFolder = "macos"
-	case "linux":
-		osFolder = "linux"
-	case "windows":
-		osFolder = "windows"
-	}
-
-	archFolder := ""
-
-	switch runtime.GOARCH {
-	case "386":
-		archFolder = "lib_x86/"
-	case "amd64":
-		archFolder = "lib_x86_64/"
-	case "arm":
-		archFolder = "lib_arm/"
-	case "arm64":
-		archFolder = "lib_arm64/"
-	}
-
-	filename := ""
-
-	switch runtime.GOOS {
-	case "linux":
-		filename = "sunvox.so"
-	case "darwin":
-		filename = "sunvox.dylib"
-	case "windows":
-		filename = "sunvox.dll"
-
-	}
-
-	dllPath := filepath.Join(libraryBaseDirectoryPath, osFolder, archFolder, filename)
-
-	return e.Init(dllPath, config)
 }
 
 // Deinit deinitializes the Sunvox Engine.
 // If for whatever reason that cannot be done, Deinit returns an error.
 //
 // It seems like Deinit() doesn't really work properly at the moment, so it's best not to rely on it.
-func (e *SunvoxEngine) Deinit() error {
+func (e *Engine) Deinit() error {
 	res := deinitEngine()
 
 	if res != 0 {
@@ -450,103 +411,106 @@ func (e *SunvoxEngine) Deinit() error {
 	return nil
 }
 
-// CreateChannel creates a SunvoxChannel and assigns it a custom ID to identify it.
-// You may choose to assign unique IDs to each Channel.
-// Note that a SunvoxEngine can only create 16 channels maximum.
-func (e *SunvoxEngine) CreateChannel(id any) (*SunvoxChannel, error) {
+// Creates a Channel with the provided ID of any type to identify it.
+// Note that the Engine can only maintain 16 open channels maximum at a time.
+func (e *Engine) NewChannel(id any) (*Channel, error) {
 
 	if !e.Initialized {
 		return nil, errors.New("error: engine has not been initialized")
 	}
 
-	available := -1
+	// Otherwise create a new one
 
-	// 16 channels max
-	for i := 0; i < 16; i++ {
-		if _, exists := e.channels[i]; !exists {
-			available = i
+	if e.ChannelCount() >= 16 {
+		return nil, errors.New("error: a maximum of 16 channels have been created already; close an existing channel")
+	}
+
+	slotID := 0
+	for i, s := range e.channels {
+		slotID = i
+		if s == nil {
 			break
 		}
 	}
 
-	if available < 0 {
-		return nil, errors.New("error: a maximum of 16 channels have been created already; close an existing channel")
-	}
-
-	res := openSlot(available)
+	res := openSlot(slotID)
 
 	if res != 0 {
-		return nil, errors.New("error: error creating SunvoxChannel; error code" + strconv.Itoa(int(res)))
+		return nil, errors.New("error: error creating Channel; error code" + strconv.Itoa(int(res)))
 	}
 
-	e.channels[available] = newSunvoxChannel(id, available)
+	slot := newSlot(id, slotID)
+	e.channels[slotID] = slot
+	return slot, nil
 
-	return e.channels[available], nil
 }
 
-type ChannelInUseType int
+// Returns the total number of open Channels in the Engine.
+func (e *Engine) ChannelCount() int {
+	num := 0
+	for _, s := range e.channels {
+		if s == nil {
+			continue
+		}
+		num++
+	}
+	return num
+}
+
+type ChannelFindMode int
 
 const (
-	ChannelAny           ChannelInUseType = iota // Return any channel with a matching ID, regardless of if it's in use or not
-	ChannelInUse                                 // Return any channel with a matching ID that is currently in use; otherwise, nil
-	ChannelInUseMaybe                            // Return any channel with a matching ID that is currently in use if possible; otherwise, any channel that matches ID
-	ChannelNotInUse                              // Return any channel with a matching ID that is currently not in use; otherwise nil
-	ChannelNotInUseMaybe                         // Return any channel with a matching ID that is currently not in use if possible; otherwise, any channel that matches ID
+	ChannelFindAny        ChannelFindMode = iota // Return any Slot with a matching ID, regardless of if it's playing or not
+	ChannelFindPlaying                           // Return any Slot with a matching ID that is currently playing
+	ChannelFindNotPlaying                        // Return any Slot with a matching ID that is currently not playing
 )
 
-// ChannelByID returns the first channel with the given ID.
-// inUse indicates whether to only focus on channels that are in use or not, and what to do if
-// channels with the desired usability cannot be found.
-//
-// For example, ChannelAny is for any channel with the ID, ChannelInUse means the channel with the ID has
-// to be in use, and ChannelInUseMaybe means the channel with the ID should be in use if possible;
-// otherwise any channel with the ID would suffice.
-func (e *SunvoxEngine) ChannelByID(id any, inUse ChannelInUseType) *SunvoxChannel {
+// Returns the first Slot with the given ID.
+// playing indicates whether to only focus on Slots that are playing or not (or either).
+// optional indicates whether to return the first Slot with the given ID, regardless of its playback status (e.g. if the find mode is optional).
+func (e *Engine) ChannelFind(id any, playing ChannelFindMode, optional bool) *Channel {
+
+	var firstFound *Channel
 
 	for i := 0; i < 16; i++ {
-		c, ok := e.channels[i]
-		if ok && c.ID == id {
+		channel := e.channels[i]
+		if channel.ID == id {
 
-			switch inUse {
-			case ChannelInUseMaybe:
-				fallthrough
-			case ChannelInUse:
-				if c.IsPlaying() {
-					return c
+			if firstFound == nil {
+				firstFound = channel
+			}
+
+			switch playing {
+			case ChannelFindPlaying:
+				if channel.IsPlaying() || optional {
+					return channel
 				}
-			case ChannelNotInUseMaybe:
-				fallthrough
-			case ChannelNotInUse:
-				if !c.IsPlaying() {
-					return c
+			case ChannelFindNotPlaying:
+				if !channel.IsPlaying() || optional {
+					return channel
 				}
-			// case ChannelAny:
+			// case SlotAny:
 			default:
-				return c
+				return channel
 			}
 
 		}
 	}
 
-	if inUse == ChannelInUseMaybe || inUse == ChannelNotInUseMaybe {
-		return e.ChannelByID(id, ChannelAny)
+	if optional {
+		return firstFound
 	}
 
 	return nil
 }
 
-// ChannelByIndex returns the channel with the given index, if it exists / has been created already.
-// If no channel is found, ChannelByID returns nil.
-func (e *SunvoxEngine) ChannelByIndex(index int) *SunvoxChannel {
-	c, ok := e.channels[index]
-	if ok {
-		return c
-	}
-	return nil
+// ChannelByIndex returns the Slot with the given index, if it exists and has been created already.
+func (e *Engine) ChannelByIndex(index int) *Channel {
+	return e.channels[index]
 }
 
-// ForEachChannel loops through each created SunvoxChannel in the engine.
-func (e *SunvoxEngine) ForEachChannel(forEach func(channel *SunvoxChannel) bool) {
+// ForEachChannel loops through each created Slot in the engine.
+func (e *Engine) ForEachChannel(forEach func(slot *Channel) bool) {
 
 	for _, c := range e.channels {
 		if !forEach(c) {
@@ -556,10 +520,10 @@ func (e *SunvoxEngine) ForEachChannel(forEach func(channel *SunvoxChannel) bool)
 
 }
 
-// IsPlayingFilename returns the Channel that has been loaded a project of the given filename.
-func (e *SunvoxEngine) ChannelByFilename(filename string) *SunvoxChannel {
+// IsPlayingFilename returns the Slot that has been loaded a project of the given filename.
+func (e *Engine) ChannelByFilepath(filename string) *Channel {
 	for _, c := range e.channels {
-		if c.ProjectFilename() == filename {
+		if c.Filepath() == filename {
 			return c
 		}
 	}
@@ -567,7 +531,7 @@ func (e *SunvoxEngine) ChannelByFilename(filename string) *SunvoxChannel {
 }
 
 // SampleRate returns the sample rate of the engine.
-func (e *SunvoxEngine) SampleRate() (int, error) {
+func (e *Engine) SampleRate() (int, error) {
 	sampleRate := getSampleRate()
 	if sampleRate < 0 {
 		return 0, errors.New(fmt.Sprintf("error retrieving engine sample rate: %d", sampleRate))
@@ -576,130 +540,164 @@ func (e *SunvoxEngine) SampleRate() (int, error) {
 }
 
 // Ticks returns the system ticks, used for setting the event timestamp.
-func (s *SunvoxEngine) Ticks() uint32 {
+func (s *Engine) Ticks() uint32 {
 	return getTicks()
 }
 
 // TicksPerSecond returns the system ticks, used for setting the event timestamp.
-func (s *SunvoxEngine) TicksPerSecond() uint32 {
+func (s *Engine) TicksPerSecond() uint32 {
 	return getTicksPerSecond()
 }
 
-// SunvoxChannel represents a channel of audio playback.
-// Each channel can play, seek / rewind, load a .sunvox file, etc.
-type SunvoxChannel struct {
+// Channel represents a project to play back audio in.
+// Each Channel can play, seek / rewind, load a .sunvox file, etc.
+type Channel struct {
 	byteData []byte
 	Index    int
 	ID       any
-	playing  bool
-	filename string
+	playing  atomic.Bool
+	filepath string
 
 	hasCustomLoop   bool
 	customLoopStart int
 	customLoopEnd   int
 
 	goroutineCancels map[string]chan bool
+
+	mutex     sync.Mutex
+	closeSlot chan bool
+	actions   chan *Future
+
+	patternCache cache
 }
 
-func newSunvoxChannel(id any, index int) *SunvoxChannel {
-	return &SunvoxChannel{
+func newSlot(id any, index int) *Channel {
+	channel := &Channel{
 		ID:               id,
 		Index:            index,
 		goroutineCancels: map[string]chan bool{},
+		closeSlot:        make(chan bool, 1),
+		actions:          make(chan *Future, 100),
+
+		patternCache: newCache(),
 	}
+
+	go func(c *Channel) {
+		for {
+
+			select {
+			case <-c.closeSlot:
+				return
+			default:
+				if len(c.actions) > 0 {
+					c.mutex.Lock()
+					for len(c.actions) > 0 {
+						action := <-c.actions
+						action.resultChan <- action.function()
+					}
+					c.mutex.Unlock()
+				} else {
+					time.Sleep(time.Millisecond * 5)
+				}
+				// pass
+			}
+
+		}
+	}(channel)
+
+	return channel
+
+}
+
+func (c *Channel) String() string {
+	if c.filepath != "" {
+		return "< Sunvox Channel : [ Project : " + c.filepath + " ] >"
+	} else if len(c.byteData) > 0 {
+		return "< Sunvox Channel : [ Song Data ] > "
+	}
+	return "< Sunvox Channel : [ Empty Song Data ] >"
 }
 
 // LoadFileFromPath simply loads a file from the given filepath.
-func (s *SunvoxChannel) LoadFileFromPath(filepath string) error {
+func (c *Channel) LoadFromFilepath(filepath string) error {
 	file, err := os.ReadFile(filepath)
 	if err != nil {
-		s.byteData = s.byteData[:0]
+		c.byteData = c.byteData[:0]
 		return err
 	}
-	err = s.LoadFileFromBytes(file)
-	s.filename = filepath
+	err = c.LoadFromBytes(file)
+	c.filepath = filepath
 	return err
 }
 
 // LoadFile loads a slice of bytes obtained from reading a .sunvox file.
 //
-// All loading functions will fail if a Channel has already begun to play back audio from a Sunvox Project.
+// All loading functions will fail if a Slot has already begun to play back audio from a Sunvox Project.
 // If you want to load a different file, close the channel and reopen it.
-func (s *SunvoxChannel) LoadFileFromBytes(data []byte) error {
+func (c *Channel) LoadFromBytes(data []byte) error {
 
-	loaded := loadFileFromMemory(s.Index, data, uint32(len(data)))
+	loaded := loadFileFromMemory(c.Index, data, uint32(len(data)))
 	if loaded != 0 {
-		s.byteData = s.byteData[:0]
-		return errors.New(fmt.Sprintf("error loading sunvox data: %d", loaded))
+		c.byteData = c.byteData[:0]
+		return errors.New(fmt.Sprintf("error loading sunvox project data: %d", loaded))
 	}
-	s.byteData = data
-	s.filename = ""
+	c.byteData = data
+	c.filepath = ""
+
+	// Clear the cache
+	c.patternCache.Clear()
+
+	// Cache stuff
+	c.ForEachPattern(func(pattern *Pattern) bool {
+		pattern.LineCount()
+		pattern.CloneParent()
+		return true
+	})
+
 	return nil
 }
 
 // LoadFileFromFS loads a file of the provided filename from the given file system.
-func (s *SunvoxChannel) LoadFileFromFS(fileSys fs.FS, filename string) error {
+func (c *Channel) LoadFromFS(fileSys fs.FS, filename string) error {
 	data, err := fs.ReadFile(fileSys, filename)
 	if err != nil {
-		s.byteData = s.byteData[:0]
+		c.byteData = c.byteData[:0]
 		return err
 	}
-	err = s.LoadFileFromBytes(data)
-	s.filename = filename
+	err = c.LoadFromBytes(data)
+	c.filepath = filename
 	return err
 }
 
-// ProjectFilename returns the project filename if the project was loaded through LoadFromFS or LoadFromPath.
+// Filepath returns the filepath if a .sunvox file was loaded through LoadFromFS or LoadFromFilepath function.
 // If it was loaded through LoadFileFromBytes(), this function will just return an empty string.
-func (s *SunvoxChannel) ProjectFilename() string {
-	return s.filename
+func (c *Channel) Filepath() string {
+	return c.filepath
 }
 
-// SetProjectFilename sets the project's filename.
-func (s *SunvoxChannel) SetProjectFilename(fname string) {
-	s.filename = fname
+// SetFilepath sets the filepath of the Channel.
+func (c *Channel) SetFilepath(fname string) {
+	c.filepath = fname
 }
 
-// // Reopen closes and reopens the SunvoxChannel with the same index and ID.
-// func (s *SunvoxChannel) Reopen() error {
-
-// 	// Cancel any running fades
-// 	if s.fadeRunning.Load() {
-// 		s.fadeCancel <- true
-// 	}
-
-// 	if err := s.Close(); err != nil {
-// 		return err
-// 	}
-
-// 	err := openSlot(s.Index)
-
-// 	if err != 0 {
-// 		return fmt.Errorf("error: error creating SunvoxChannel; error code %d", int(err))
-// 	}
-
-// 	return nil
-
-// }
-
-// IsValid returns if the SunvoxChannel has data loaded.
-func (s *SunvoxChannel) IsValid() bool {
-	return len(s.byteData) > 0
+// IsValid returns if the Slot has data loaded.
+func (c *Channel) IsValid() bool {
+	return len(c.byteData) > 0
 }
 
-// ProjectName returns the name for the project loaded in the channel.
+// SongName returns the name for the project loaded in the channel.
 // If there is an issue getting the song name, the function will just return an empty string.
-func (s *SunvoxChannel) ProjectName() string {
-	return getSongName(s.Index)
+func (c *Channel) SongName() string {
+	return getSongName(c.Index)
 }
 
-// SetProjectName sets the name for the project loaded in the channel.
+// SetSongName sets the name for the project loaded in the channel.
 // If there is an issue getting the song name, the function will return an error.
-func (s *SunvoxChannel) SetProjectName(name string) error {
-	res := setSongName(s.Index, name)
+func (c *Channel) SetSongName(name string) error {
+	res := setSongName(c.Index, name)
 
 	if res != 0 {
-		return errors.New(fmt.Sprintf("error setting the project name for the project loaded in channel index %d; error code %d", s.Index, res))
+		return errors.New(fmt.Sprintf("error setting the project name for the project loaded in channel index %d; error code %d", c.Index, res))
 	}
 
 	return nil
@@ -707,141 +705,190 @@ func (s *SunvoxChannel) SetProjectName(name string) error {
 }
 
 // SetVolume sets the volume of the project loaded in the channel. Valid values range from 0 to 1. The fidelity is in 1/256 steps.
-func (s *SunvoxChannel) SetVolume(volume float32) {
+func (c *Channel) SetVolume(volume float32) {
 	if volume > 1 {
 		volume = 1
 	}
 	if volume < 0 {
 		volume = 0
 	}
-	setSlotVolume(s.Index, int(volume*256))
+	setSlotVolume(c.Index, int(volume*256))
 }
 
-// Volume returns the current volume of the SunvoxChannel, ranging from 0 to 1.
-func (s *SunvoxChannel) Volume() (float32, error) {
-	res := setSlotVolume(s.Index, -1) // Negative values are ignored; the function returns the current volume
+// Volume returns the current volume of the Channel, ranging from 0 to 1.
+func (c *Channel) Volume() (float32, error) {
+	res := setSlotVolume(c.Index, -1) // Negative values are ignored; the function returns the current volume
 
 	if res < 0 {
-		return 0, errors.New(fmt.Sprintf("error retrieving SunvoxChannel index %d volume; error code %d", s.Index, res))
+		return 0, errors.New(fmt.Sprintf("error retrieving Channel index %d volume; error code %d", c.Index, res))
 	}
 
 	return float32(res) / 256, nil
 
 }
 
-// PlayFromBeginning plays the song contained within the SunvoxChannel from the beginning (line number 0).
-//
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// Plays the song contained within the Channel from the beginning (line number 0).
+// If the Channel is unable to execute the function for whatever reason, the Future will contain an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) PlayFromBeginning() error {
+func (c *Channel) PlayFromBeginning() *Future {
 
-	// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	c.playing.Store(true)
 
-	res := playFromBeginning(s.Index)
-	if res < 0 {
-		return errors.New(fmt.Sprintf("error playing SunvoxChannel index %d; error code %d", s.Index, res))
-	}
-	s.playing = true
+	future := newFuture(func() any {
 
-	return nil
+		if !c.IsValid() {
+			return errors.New(fmt.Sprintf("Channel not loaded"))
+		}
+
+		// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
+		c.PauseAudioEngine()
+		defer c.ResumeAudioEngine()
+
+		res := playFromBeginning(c.Index)
+		if res < 0 {
+			c.playing.Store(false)
+			return errors.New(fmt.Sprintf("error playing Channel index %d; error code %d", c.Index, res))
+		}
+
+		return nil
+
+	})
+
+	c.actions <- future
+
+	return future
 
 }
 
-// Play plays the song contained within the SunvoxChannel from wherever the playhead currently is.
-// It will also resume playback on stopped SunvoxChannels.
+// Play plays the song contained within the Channel from wherever the playhead currently is.
+// It will also resume playback on stopped Channels.
 //
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) Play() error {
+func (c *Channel) Play() *Future {
 
-	// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	c.playing.Store(true)
 
-	res := play(s.Index)
-	if res < 0 {
-		return errors.New(fmt.Sprintf("error playing SunvoxChannel index %d; error code %d", s.Index, res))
-	}
-	s.playing = true
+	future := newFuture(func() any {
 
-	return nil
+		if !c.IsValid() {
+			return errors.New(fmt.Sprintf("Channel not loaded"))
+		}
+
+		// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
+		c.PauseAudioEngine()
+		defer c.ResumeAudioEngine()
+
+		res := play(c.Index)
+		if res < 0 {
+			c.playing.Store(false)
+			return errors.New(fmt.Sprintf("error playing Channel index %d; error code %d", c.Index, res))
+		}
+
+		return nil
+
+	})
+
+	c.actions <- future
+
+	return future
 }
 
 // Seek seeks playback to the given line number.
 //
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) Seek(lineNum int) error {
+func (c *Channel) Seek(lineNum int) *Future {
 
-	// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	future := newFuture(func() any {
 
-	res := rewind(s.Index, lineNum)
+		if !c.IsValid() {
+			return errors.New(fmt.Sprintf("Channel not loaded"))
+		}
 
-	if res != 0 {
-		return errors.New(fmt.Sprintf("error seeking SunvoxChannel index %d; error code %d", s.Index, res))
-	}
+		// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
+		c.PauseAudioEngine()
+		defer c.ResumeAudioEngine()
 
-	return nil
+		res := rewind(c.Index, lineNum)
+
+		if res != 0 {
+			return errors.New(fmt.Sprintf("error seeking Channel index %d; error code %d", c.Index, res))
+		}
+
+		return nil
+
+	})
+
+	return future
+
 }
 
-// Stop stops / pauses audio playback that is currently playing back through the SunvoxChannel.
+// Stop stops / pauses audio playback that is currently playing back through the Channel.
 // If executed the second time, all continuing audio (like repeating echos or delays) is stopped, like in Sunvox.
 //
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
 //
-// Note that functions that initiate or modify playback on a playing SunvoxChannel will be slow (on the order of ~50-100ms).
-// If you do not need it immediately, it might be best to queue playback using one of the Queue* functions.
-func (s *SunvoxChannel) Stop() error {
+// The function returns a Future.
+func (c *Channel) Stop() *Future {
 
-	// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	c.playing.Store(false)
 
-	if !s.IsValid() {
+	future := newFuture(func() any {
+
+		if !c.IsValid() {
+			return errors.New(fmt.Sprintf("Channel not loaded"))
+		}
+
+		// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
+		c.PauseAudioEngine()
+		defer c.ResumeAudioEngine()
+
+		res := stop(c.Index)
+
+		if res != 0 {
+			return errors.New(fmt.Sprintf("error seeking Channel index %d; error code %d", c.Index, res))
+		}
+
 		return nil
-	}
-	res := stop(s.Index)
-	if res < 0 {
-		return errors.New(fmt.Sprintf("error playing SunvoxChannel index %d; error code %d", s.Index, res))
-	}
-	s.playing = false
 
-	return nil
+	})
+
+	c.actions <- future
+
+	return future
+
 }
 
 const customLoopLineAmount = 99999999
 
 // SetCustomLoop loops a stretch of patterns between two line numbers by isolating them.
-// This is done by moving all other patterns to the left, and aligning the
-// patterns between the ranges specified to start at line 0 (so normal playback with looping enabled
-// goes from line 0 to the end of the pattern range specified).
+// This is done by moving all other patterns to the left, to "before" line 0, and moving the
+// remaining patterns between the ranges specified to start at line 0.
+// This way, normal playback goes from line 0 to the end of the pattern range specified.
 //
 // Be sure to restart playback from the beginning / line 0 after calling SetCustomLoop, as Sunvox's engine
 // finds the bounds of the current song for looping / ending purposes when playback is initiated.
-func (s *SunvoxChannel) SetCustomLoop(startX, endX int) {
+func (c *Channel) SetCustomLoop(startX, endX int) {
 
-	if startX == s.customLoopStart && endX == s.customLoopEnd {
+	if startX == c.customLoopStart && endX == c.customLoopEnd {
 		return
 	}
 
-	s.ResetCustomLoop()
+	c.ResetCustomLoop()
 
 	// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	c.PauseAudioEngine()
+	defer c.ResumeAudioEngine()
 
 	leastX := math.MaxInt
 
-	s.ForEachPattern(func(pattern *SunvoxPattern) bool {
+	c.ForEachPattern(func(pattern *Pattern) bool {
 
 		lc, err := pattern.LineCount()
 		if err != nil {
@@ -859,68 +906,68 @@ func (s *SunvoxChannel) SetCustomLoop(startX, endX int) {
 
 	})
 
-	s.ForEachPattern(func(pattern *SunvoxPattern) bool {
+	c.ForEachPattern(func(pattern *Pattern) bool {
 		if pattern.X() > 0 {
 			pattern.Move(-leastX, 0)
 		}
 		return true
 	})
 
-	s.hasCustomLoop = true
-	s.customLoopStart = leastX
-	s.customLoopEnd = endX - leastX
+	c.hasCustomLoop = true
+	c.customLoopStart = leastX
+	c.customLoopEnd = endX - leastX
 
 }
 
 // CustomLoopStart returns the start of the custom loop, if one is set.
 // If one is not set, then it returns -1.
-func (s *SunvoxChannel) CustomLoopStart() int {
-	if s.hasCustomLoop {
-		return s.customLoopStart
+func (c *Channel) CustomLoopStart() int {
+	if c.hasCustomLoop {
+		return c.customLoopStart
 	}
 	return 0
 }
 
 // CustomLoopEnd returns the end of the custom loop, if one is set.
 // If one is not set, then it returns -1.
-func (s *SunvoxChannel) CustomLoopEnd() int {
-	if s.hasCustomLoop {
-		return s.customLoopEnd
+func (c *Channel) CustomLoopEnd() int {
+	if c.hasCustomLoop {
+		return c.customLoopEnd
 	}
 	return 0
 }
 
 // ResetCustomLoop resets any custom loop by moving Patterns back to their original locations.
-func (s *SunvoxChannel) ResetCustomLoop() {
+func (c *Channel) ResetCustomLoop() {
 
-	if !s.hasCustomLoop {
+	if !c.hasCustomLoop {
 		return
 	}
 
 	// It's faster to make changes while the audio engine is paused, regardless of if a song is playing.
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	c.PauseAudioEngine()
+	defer c.ResumeAudioEngine()
 
-	s.ForEachPattern(func(pattern *SunvoxPattern) bool {
+	c.ForEachPattern(func(pattern *Pattern) bool {
 
 		if pattern.X() < 0 {
 			pattern.Move(customLoopLineAmount, 0)
 		} else {
-			pattern.Move(s.customLoopStart, 0)
+			pattern.Move(c.customLoopStart, 0)
 		}
 
 		return true
 	})
 
-	s.customLoopStart = 0
-	s.customLoopEnd = 0
-	s.hasCustomLoop = false
+	c.customLoopStart = 0
+	c.customLoopEnd = 0
+	c.hasCustomLoop = false
 
 }
 
 // HasCustomLoop returns if a custom loop is set.
-func (s *SunvoxChannel) HasCustomLoop() bool {
-	return s.hasCustomLoop
+func (c *Channel) HasCustomLoop() bool {
+	return c.hasCustomLoop
 }
 
 // SetOnCurrentLineChange sets a callback to be run on another goroutine that signals when the line changes.
@@ -933,10 +980,10 @@ func (s *SunvoxChannel) HasCustomLoop() bool {
 //
 // The goroutine will exit if the Channel closes or another callback is set.
 // Setting onLineChange to nil will cancel any currently running callback.
-func (s *SunvoxChannel) SetOnCurrentLineChange(pollResolution time.Duration, onLinechange func(line int) bool) {
+func (c *Channel) SetOnCurrentLineChange(pollResolution time.Duration, onLinechange func(line int) bool) {
 
 	// Attempt to cancel a running goroutine if one has been set for this callback
-	s.cancelRunningGoroutine("SetOnCurrentLineChange")
+	c.cancelRunningGoroutine("SetOnCurrentLineChange")
 
 	if onLinechange == nil {
 		return
@@ -957,13 +1004,11 @@ func (s *SunvoxChannel) SetOnCurrentLineChange(pollResolution time.Duration, onL
 				return
 			default:
 
-				l := s.CurrentLine()
+				l := c.CurrentLine()
 
 				if l != line {
-					if onLinechange != nil {
-						if !onLinechange(l) {
-							return
-						}
+					if !onLinechange(l) {
+						return
 					}
 					line = l
 				}
@@ -973,7 +1018,7 @@ func (s *SunvoxChannel) SetOnCurrentLineChange(pollResolution time.Duration, onL
 
 		}
 	}(cancel)
-	s.goroutineCancels["SetOnCurrentLineChange"] = cancel
+	c.goroutineCancels["SetOnCurrentLineChange"] = cancel
 }
 
 // SetOnPatternTouch sets a callback to be run on another goroutine when patterns are touched by the playhead during playback.
@@ -983,16 +1028,16 @@ func (s *SunvoxChannel) SetOnCurrentLineChange(pollResolution time.Duration, onL
 //
 // pollResolution is the resolution of the polling for the callback / amount of time slept between polls.
 // If less than or equal to 0, it will be the default (10ms / 100 times per second).
-// onPatternTouch is the callback to be called with the SunvoxPattern that was touched. The callback must return a boolean value;
+// onPatternTouch is the callback to be called with the Pattern that was touched. The callback must return a boolean value;
 // if it returns false, the goroutine exits.
 // justStarted indicates if the pattern is just starting to be played. If false, the pattern is just finishing being played.
 //
 // The goroutine will exit if the Channel closes or another callback is set.
 // Setting onPatternTouch to nil will cancel any currently running callback.
-func (s *SunvoxChannel) SetOnPatternTouch(pollResolution time.Duration, onPatternTouch func(p *SunvoxPattern, justStarted bool) bool) {
+func (c *Channel) SetOnPatternTouch(pollResolution time.Duration, onPatternTouch func(p *Pattern, justStarted bool) bool) {
 
 	// Attempt to cancel a running goroutine if one has been set for this callback
-	s.cancelRunningGoroutine("SetOnPatternTouch")
+	c.cancelRunningGoroutine("SetOnPatternTouch")
 
 	if onPatternTouch == nil {
 		return
@@ -1016,8 +1061,8 @@ func (s *SunvoxChannel) SetOnPatternTouch(pollResolution time.Duration, onPatter
 				return
 			default:
 
-				l := s.CurrentLine()
-				s.ForEachPattern(func(pattern *SunvoxPattern) bool {
+				l := c.CurrentLine()
+				c.ForEachPattern(func(pattern *Pattern) bool {
 					lc, _ := pattern.LineCount()
 
 					if l >= pattern.X() && l <= pattern.X()+lc {
@@ -1029,7 +1074,7 @@ func (s *SunvoxChannel) SetOnPatternTouch(pollResolution time.Duration, onPatter
 				for patternIndex := range touchingPatterns {
 					_, wasTouching := wasTouchingPatterns[patternIndex]
 					if !wasTouching {
-						if !onPatternTouch(s.PatternByIndex(patternIndex), true) {
+						if !onPatternTouch(c.PatternByIndex(patternIndex), true) {
 							return
 						}
 					}
@@ -1038,7 +1083,7 @@ func (s *SunvoxChannel) SetOnPatternTouch(pollResolution time.Duration, onPatter
 				for patternIndex := range wasTouchingPatterns {
 					_, nowTouching := touchingPatterns[patternIndex]
 					if !nowTouching {
-						if !onPatternTouch(s.PatternByIndex(patternIndex), false) {
+						if !onPatternTouch(c.PatternByIndex(patternIndex), false) {
 							return
 						}
 					}
@@ -1060,105 +1105,105 @@ func (s *SunvoxChannel) SetOnPatternTouch(pollResolution time.Duration, onPatter
 
 	}(cancel)
 
-	s.goroutineCancels["SetOnPatternTouch"] = cancel
+	c.goroutineCancels["SetOnPatternTouch"] = cancel
 
 }
 
 // CurrentSignalLevel returns the current signal level of the engine, ranging from 0 to 1 for the left
 // and right audio channels.
-func (s *SunvoxChannel) CurrentSignalLevel() (float32, float32) {
-	left := getCurrentSignalLevel(s.Index, 0)
-	right := getCurrentSignalLevel(s.Index, 1)
+func (c *Channel) CurrentSignalLevel() (float32, float32) {
+	left := getCurrentSignalLevel(c.Index, 0)
+	right := getCurrentSignalLevel(c.Index, 1)
 	return float32(left) / 255, float32(right) / 255
 }
 
 // CurrentLine returns the current line of playback for the Sunvox project playing through the Channel.
-func (s *SunvoxChannel) CurrentLine() int {
-	return int(getCurrentLine(s.Index))
+func (c *Channel) CurrentLine() int {
+	return int(getCurrentLine(c.Index))
 }
 
 // LengthInFrames returns the length of the project in frames.
-func (s *SunvoxChannel) LengthInFrames() int {
-	return int(getLengthFrames(s.Index))
+func (c *Channel) LengthInFrames() int {
+	return int(getLengthFrames(c.Index))
 }
 
 // LengthInFrames returns the length of the project in frames.
-func (s *SunvoxChannel) LengthInLines() int {
-	return int(getLengthLines(s.Index))
+func (c *Channel) LengthInLines() int {
+	return int(getLengthLines(c.Index))
 }
 
 // Length returns the length of the project as a time.Duration.
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) Length() (time.Duration, error) {
+func (c *Channel) Length() (time.Duration, error) {
 	sampleRate, err := engine.SampleRate()
 	if err != nil {
 		return 0, errors.New("error calculating the length of the sunvox project in time due to a sample rate retrieval issue")
 	}
-	l := float32(s.LengthInFrames()) / float32(sampleRate)
+	l := float32(c.LengthInFrames()) / float32(sampleRate)
 	return time.Duration(l) * time.Second, nil
 }
 
-// PauseAudioEngine pauses the global audio playback engine in Sunvox for the project in this SunvoxChannel.
+// PauseAudioEngine pauses the global audio playback engine in Sunvox for the project in this Channel.
 // When paused, all audio stops (including echos, delays, etc).
 //
 // This does not pause the playback state of the project
 // (i.e. if it was playing a song, it still is, even if the audio engine is paused, regardless of if a song is playing.).
 //
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) PauseAudioEngine() error {
-	res := pause(s.Index)
+func (c *Channel) PauseAudioEngine() error {
+	res := pause(c.Index)
 	if res < 0 {
-		return errors.New(fmt.Sprintf("error playing SunvoxChannel index %d; error code %d", s.Index, res))
+		return errors.New(fmt.Sprintf("error playing Channel index %d; error code %d", c.Index, res))
 	}
 	return nil
 }
 
-// ResumeAudioEngine resumes the global audio playback engine in Sunvox for the project in this SunvoxChannel.
+// ResumeAudioEngine resumes the global audio playback engine in Sunvox for the project in this Channel.
 // When resumed, any executing audio continues (including echos, delays, etc).
 //
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) ResumeAudioEngine() error {
-	res := resume(s.Index)
+func (c *Channel) ResumeAudioEngine() error {
+	res := resume(c.Index)
 	if res < 0 {
-		return errors.New(fmt.Sprintf("error playing SunvoxChannel index %d; error code %d", s.Index, res))
+		return errors.New(fmt.Sprintf("error playing Channel index %d; error code %d", c.Index, res))
 	}
 	return nil
 }
 
-// IsLooping returns if the SunvoxChannel is set to loop audio playback (which is the default).
-func (s *SunvoxChannel) IsLooping() bool {
-	return getAutostop(s.Index) == 0
+// IsLooping returns if the Channel is set to loop audio playback (which is the default).
+func (c *Channel) IsLooping() bool {
+	return getAutostop(c.Index) == 0
 }
 
-// SetLooping sets whether the SunvoxChannel should loop.
+// SetLooping sets whether the Channel should loop.
 //
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) SetLooping(loop bool) error {
+func (c *Channel) SetLooping(loop bool) error {
 
-	if loop == s.IsLooping() {
+	if loop == c.IsLooping() {
 		return nil
 	}
 
-	s.PauseAudioEngine()
-	defer s.ResumeAudioEngine()
+	c.PauseAudioEngine()
+	defer c.ResumeAudioEngine()
 
 	st := 1
 	if loop {
 		st = 0
 	}
 
-	res := setAutostop(s.Index, st)
+	res := setAutostop(c.Index, st)
 
 	if res != 0 {
-		return errors.New(fmt.Sprintf("error setting loop on SunvoxChannel index %d; error code %d", s.Index, res))
+		return errors.New(fmt.Sprintf("error setting loop on Channel index %d; error code %d", c.Index, res))
 	}
 
 	return nil
@@ -1166,32 +1211,32 @@ func (s *SunvoxChannel) SetLooping(loop bool) error {
 
 // Returns if the channel is currently playing back audio.
 // This will return true even if a one-shot / non-looped song is stopped at the end of the song.
-func (s *SunvoxChannel) IsPlaying() bool {
-	return s.playing
+func (c *Channel) IsPlaying() bool {
+	return c.playing.Load()
 }
 
 // Returns if the channel is at the end of the song (only if the song does not loop).
-func (s *SunvoxChannel) IsAtEndOfSong() bool {
-	return endOfSong(s.Index) == 1
+func (c *Channel) IsAtEndOfSong() bool {
+	return endOfSong(c.Index) == 1
 }
 
 // PatternCount returns the number of patterns in the channel, and an error if it was impossible to determine.
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) PatternCount() (int, error) {
+func (c *Channel) PatternCount() (int, error) {
 
 	// number of pattern slots, not number of patterns
-	slotCount := getNumberOfPatternSlots(s.Index)
+	slotCount := getNumberOfPatternSlots(c.Index)
 
 	if slotCount < 0 {
-		return 0, errors.New(fmt.Sprintf("error getting pattern count for SunvoxChannel index %d; error code %d", s.Index, slotCount))
+		return 0, errors.New(fmt.Sprintf("error getting pattern count for Channel index %d; error code %d", c.Index, slotCount))
 	}
 
 	patternCount := 0
 
-	for i := 0; i < int(slotCount); i++ {
-		if getPatternLineCount(s.Index, i) > 0 {
+	for i := range slotCount {
+		if getPatternLineCount(c.Index, int(i)) > 0 {
 			patternCount++
 		}
 	}
@@ -1201,19 +1246,19 @@ func (s *SunvoxChannel) PatternCount() (int, error) {
 }
 
 // PatternByName returns a Pattern with the specified name; if it doesn't exist, PatternByName will return nil.
-func (s *SunvoxChannel) PatternByName(name string) *SunvoxPattern {
-	patternID := findPattern(s.Index, name)
+func (c *Channel) PatternByName(name string) *Pattern {
+	patternID := findPattern(c.Index, name)
 	if patternID >= 0 {
-		return &SunvoxPattern{Channel: s, Index: int(patternID)}
+		return &Pattern{Channel: c, Index: int(patternID)}
 	}
 	return nil
 }
 
 // PatternByIndex returnss the specified numeric patternIndex argument.
 // If patternIndex is outside of the range of patterns in the song, PatternByIndex will return nil.
-func (s *SunvoxChannel) PatternByIndex(patternIndex int) *SunvoxPattern {
+func (c *Channel) PatternByIndex(patternIndex int) *Pattern {
 
-	patternCount, err := s.PatternCount()
+	patternCount, err := c.PatternCount()
 	if err != nil {
 		return nil
 	}
@@ -1222,27 +1267,27 @@ func (s *SunvoxChannel) PatternByIndex(patternIndex int) *SunvoxPattern {
 		return nil
 	}
 
-	if getPatternLineCount(s.Index, patternIndex) <= 0 {
+	if getPatternLineCount(c.Index, patternIndex) <= 0 {
 		return nil
 	}
 
-	return &SunvoxPattern{
-		Channel: s,
+	return &Pattern{
+		Channel: c,
 		Index:   patternIndex,
 	}
 
 }
 
-// ForEachPattern iterates through all patterns contained in the SunvoxChannel and executes the provided forEach
+// ForEachPattern iterates through all patterns contained in the Channel and executes the provided forEach
 // function on each one. If the function returns false, the function stops iterating through the pattern set.
-func (s *SunvoxChannel) ForEachPattern(forEach func(pattern *SunvoxPattern) bool) {
-	count, err := s.PatternCount()
+func (c *Channel) ForEachPattern(forEach func(pattern *Pattern) bool) {
+	count, err := c.PatternCount()
 	if err != nil {
 		return
 	}
 	for i := 0; i < count; i++ {
-		p := &SunvoxPattern{
-			Channel: s,
+		p := &Pattern{
+			Channel: c,
 			Index:   i,
 		}
 		if !forEach(p) {
@@ -1253,58 +1298,62 @@ func (s *SunvoxChannel) ForEachPattern(forEach func(pattern *SunvoxPattern) bool
 
 // Locks the channel for simultaneous read/write from different threads / goroutines for the same channel.
 // Some functions marked as "USE LOCK/UNLOCK" can't work without locking at all.
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) Lock() error {
-	res := lock(s.Index)
+func (c *Channel) Lock() error {
+	res := lock(c.Index)
 	if res != 0 {
-		return errors.New(fmt.Sprintf("error locking channel %d", s.Index))
+		return errors.New(fmt.Sprintf("error locking channel %d", c.Index))
 	}
 	return nil
 }
 
 // Unlocks the channel for simultaneous read/write from different threads / goroutines for the same channel.
 // Some functions marked as "USE LOCK/UNLOCK" can't work without locking at all.
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) Unlock() error {
-	res := unlock(s.Index)
+func (c *Channel) Unlock() error {
+	res := unlock(c.Index)
 	if res != 0 {
-		return errors.New(fmt.Sprintf("error unlocking channel %d", s.Index))
+		return errors.New(fmt.Sprintf("error unlocking channel %d", c.Index))
 	}
 	return nil
 }
 
 // Close closes the channel and removes it from playback.
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) Close() error {
-	res := closeSlot(s.Index)
+func (c *Channel) Close() error {
+	res := closeSlot(c.Index)
 	if res != 0 {
-		return errors.New(fmt.Sprintf("error closing channel %d", s.Index))
+		return errors.New(fmt.Sprintf("error closing channel %d", c.Index))
 	}
-	delete(engine.channels, s.Index)
+
+	slices.Replace(engine.channels, c.Index, c.Index+1, nil)
+
+	// delete(engine.slots, s.Index)
 
 	// Cancel all running callback goroutines
-	s.cancelRunningGoroutine("")
+	c.cancelRunningGoroutine("")
+	c.closeSlot <- true
 
 	return nil
 }
 
-func (s *SunvoxChannel) cancelRunningGoroutine(cancelName string) {
+func (c *Channel) cancelRunningGoroutine(cancelName string) {
 	if cancelName == "" {
-		for _, c := range s.goroutineCancels {
+		for _, c := range c.goroutineCancels {
 			c <- true
 		}
-		clear(s.goroutineCancels)
+		clear(c.goroutineCancels)
 	} else {
-		if c, ok := s.goroutineCancels[cancelName]; ok {
+		if c, ok := c.goroutineCancels[cancelName]; ok {
 			c <- true
 		}
-		delete(s.goroutineCancels, cancelName)
+		delete(c.goroutineCancels, cancelName)
 	}
 }
 
@@ -1312,48 +1361,95 @@ func (s *SunvoxChannel) cancelRunningGoroutine(cancelName string) {
 // can be heard from the speakers. If setTimestamp is false, then the event will be automatically set to
 // the current time. Otherwise, the resulting time is the timestamp + sound latency * 2 (with timestamp
 // being retrieved from GetTicks()).
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s *SunvoxChannel) SetEventTimestamp(setTimestamp bool, timestamp uint32) error {
+func (c *Channel) SetEventTimestamp(setTimestamp bool, timestamp uint32) error {
 	set := 0
 	if setTimestamp {
 		set = 1
 	}
-	res := setEventT(s.Index, set, timestamp)
+	res := setEventT(c.Index, set, timestamp)
 	if res < 0 {
-		return errors.New(fmt.Sprintf("error sending event to channel %d", s.Index))
+		return errors.New(fmt.Sprintf("error sending event to channel %d", c.Index))
 	}
 	return nil
 }
 
-func (s *SunvoxChannel) SendEvent(trackNum, note, velocity, module, ctrlEffect, parameterValue int) error {
-	res := sendEvent(s.Index, trackNum, note, velocity, module, ctrlEffect, parameterValue)
+func (c *Channel) SendEvent(trackNum, note, velocity, module, ctrlEffect, parameterValue int) error {
+	res := sendEvent(c.Index, trackNum, note, velocity, module, ctrlEffect, parameterValue)
 	if res < 0 {
-		return errors.New(fmt.Sprintf("error sending event to channel %d", s.Index))
+		return errors.New(fmt.Sprintf("error sending event to channel %d", c.Index))
 	}
 	return nil
 }
 
-// SunvoxPattern represents a pattern in a Sunvox song.
-type SunvoxPattern struct {
-	Channel *SunvoxChannel
+// Pattern represents a pattern in a Sunvox song.
+type Pattern struct {
+	Channel *Channel
 	Index   int
 }
 
 // IsValid returns if the pattern exists (specifically, if the pattern has any lines).
-func (p *SunvoxPattern) IsValid() bool {
+func (p *Pattern) IsValid() bool {
 	lc, err := p.LineCount()
 	return err == nil && lc > 0
 }
 
+// IsTouchingPlayhead returns if the channel is currently touching the playhead.
+func (p *Pattern) IsTouchingPlayhead() bool {
+	line := p.Channel.CurrentLine()
+	return p.IsValid() && line >= p.X() && line <= p.X2()
+}
+
+// IsClone returns if the Pattern is a clone or not.
+func (p *Pattern) IsClone() bool {
+	return p.CloneParent() != nil
+}
+
+// If the Pattern is a clone, CloneParent returns the Pattern that it is a clone of.
+// If the Pattern is not a clone, the function returns nil.
+func (p *Pattern) CloneParent() *Pattern {
+
+	if clone := p.Channel.patternCache.Get(p.Index, "CloneParent"); clone != nil {
+		return clone.(*Pattern)
+	}
+
+	// The idea behind this is that we change the name of the pattern to be some random string;
+	// We then call Channel.PatternByName() with the changed name.
+	// The first pattern returned with that name has to be a non-cloned pattern because it
+	// wouldn't make sense for a clone to have a lower pattern number than the original.
+	//
+	// If the index returned differs from this pattern's index, then this pattern
+	// is a clone of that one. If it's the same, then this is the original pattern, not the clone.
+
+	origName := p.Name()
+	defer p.SetName(origName)
+
+	rs := randomString(16)
+	p.SetName(rs)
+	orig := p.Channel.PatternByName(rs)
+
+	if orig != nil && orig.Index != p.Index {
+		p.Channel.patternCache.Set(p.Index, "CloneParent", orig)
+		return orig
+	}
+
+	p.Channel.patternCache.Set(p.Index, "CloneParent", nil)
+	return nil
+}
+
 // SetXY sets the X (line position) and Y of the pattern to the given values.
-// If the SunvoxPattern is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Pattern is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (p *SunvoxPattern) SetXY(x, y int) error {
+func (p *Pattern) SetXY(x, y int) error {
 	p.Channel.PauseAudioEngine()
 	defer p.Channel.ResumeAudioEngine()
+
+	p.Channel.mutex.Lock()
+	defer p.Channel.mutex.Unlock()
+
 	p.Channel.Lock()
 	res := setPatternXY(p.Channel.Index, p.Index, x, y)
 	if res != 0 {
@@ -1364,33 +1460,34 @@ func (p *SunvoxPattern) SetXY(x, y int) error {
 }
 
 // Move moves the pattern by the dx (with dx being in lines) and dy values specified.
-// If the SunvoxPattern is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Pattern is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (p *SunvoxPattern) Move(dx, dy int) error {
+func (p *Pattern) Move(dx, dy int) error {
 	x := p.X()
 	y := p.Y()
 	return p.SetXY(x+dx, y+dy)
 }
 
-// X returns the Line number (x-coordinate) of the pattern in Sunvox.
-func (p *SunvoxPattern) X() int {
+// X returns the Line number (x-coordinate) of the pattern.
+func (p *Pattern) X() int {
 	return int(getPatternX(p.Channel.Index, p.Index))
 }
 
-// Y returns the Y coordinate of the pattern in Sunvox.
-func (p *SunvoxPattern) Y() int {
+// Y returns the Y coordinate of the pattern.
+func (p *Pattern) Y() int {
 	return int(getPatternY(p.Channel.Index, p.Index))
 }
 
-func (p *SunvoxPattern) X2() int {
+// Returns the ending line number (x-coordinate) of the pattern.
+func (p *Pattern) X2() int {
 	lc, _ := p.LineCount()
 	return p.X() + lc
 }
 
-// CustomLooplessX returns the Line number (x-coordinate) of the pattern in Sunvox as if there was no
+// CustomLooplessX returns the Line number (x-coordinate) of the pattern as if there was no
 // custom loop set.
-func (p *SunvoxPattern) CustomLooplessX() int {
+func (p *Pattern) CustomLooplessX() int {
 	x := p.X()
 	if p.Channel.hasCustomLoop {
 		// Less than -100K line number, we're gonna assume it must be due to a custom loop, haha
@@ -1405,7 +1502,7 @@ func (p *SunvoxPattern) CustomLooplessX() int {
 
 // CustomLooplessX2 returns the Line number (x-coordinate) of the end of the pattern in Sunvox as if there was no
 // custom loop set.
-func (p *SunvoxPattern) CustomLooplessX2() int {
+func (p *Pattern) CustomLooplessX2() int {
 	x := p.X2()
 	if p.Channel.hasCustomLoop {
 		// Less than -100K line number, we're gonna assume it must be due to a custom loop, haha
@@ -1419,16 +1516,35 @@ func (p *SunvoxPattern) CustomLooplessX2() int {
 }
 
 // Name returns the name of the given Pattern.
-func (p *SunvoxPattern) Name() string {
+func (p *Pattern) Name() string {
 	return getPatternName(p.Channel.Index, p.Index)
+}
+
+// SetName sets the name of the given Pattern to the specified string.
+func (p *Pattern) SetName(name string) error {
+	if err := p.Channel.Lock(); err != nil {
+		return err
+	}
+
+	err := setPatternName(p.Channel.Index, p.Index, name)
+	if err < 0 {
+		return errors.New(fmt.Sprintf("error setting pattern %d name to %s in channel %d; error code %d", p.Index, name, p.Channel.Index, err))
+	}
+
+	if err := p.Channel.Unlock(); err != nil {
+		return err
+	}
+
+	return nil
+
 }
 
 // SetMute sets the pattern to be muted (or not). It returns whether the channel was previously muted or not,
 // and an error if muting could not be done for whatever reason.
-// If the SunvoxPattern is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Pattern is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (p *SunvoxPattern) SetMute(muted bool) (bool, error) {
+func (p *Pattern) SetMute(muted bool) (bool, error) {
 	m := 0
 	if muted {
 		m = 1
@@ -1457,12 +1573,12 @@ func (p *SunvoxPattern) SetMute(muted bool) (bool, error) {
 var cachedPatternData = map[int]map[string]any{}
 
 // LineCount returns the number of lines in the pattern.
-// If the SunvoxPattern is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Pattern is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (p *SunvoxPattern) LineCount() (int, error) {
+func (p *Pattern) LineCount() (int, error) {
 
-	if v := patternCache.Get(p.Index, "LineCount"); v != nil {
+	if v := p.Channel.patternCache.Get(p.Index, "LineCount"); v != nil {
 		return v.(int), nil
 	}
 
@@ -1474,16 +1590,16 @@ func (p *SunvoxPattern) LineCount() (int, error) {
 		return int(res), errors.New(fmt.Sprintf("error getting pattern line count from channel %d and pattern %d", p.Channel.Index, p.Index))
 	}
 
-	patternCache.Set(p.Index, "LineCount", int(res))
+	p.Channel.patternCache.Set(p.Index, "LineCount", int(res))
 
 	return int(res), nil
 }
 
 // TrackCount returns the number of tracks in the pattern.
-// If the SunvoxPattern is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Pattern is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (p *SunvoxPattern) TrackCount() (int, error) {
+func (p *Pattern) TrackCount() (int, error) {
 
 	res := getPatternTrackCount(p.Channel.Index, p.Index)
 	if res < 0 {
@@ -1493,10 +1609,17 @@ func (p *SunvoxPattern) TrackCount() (int, error) {
 }
 
 // Data returns the data from the pattern for reading and modification.
-// If the SunvoxPattern is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Pattern is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (p *SunvoxPattern) Data() (*SunvoxPatternData, error) {
+func (p *Pattern) Data() (*PatternData, error) {
+
+	p.Channel.mutex.Lock()
+	defer p.Channel.mutex.Unlock()
+
+	p.Channel.Lock()
+	defer p.Channel.Unlock()
+
 	addr := getPatternData(p.Channel.Index, p.Index)
 
 	lineCount, err := p.LineCount()
@@ -1509,7 +1632,7 @@ func (p *SunvoxPattern) Data() (*SunvoxPatternData, error) {
 		return nil, err
 	}
 
-	res := &SunvoxPatternData{
+	res := &PatternData{
 		trackCount: trackCount,
 		Data:       (unsafe.Slice(addr, lineCount*trackCount)),
 	}
@@ -1519,12 +1642,12 @@ func (p *SunvoxPattern) Data() (*SunvoxPatternData, error) {
 
 // ModuleByName returns the module by the specified moduleName.
 // If a module with the specified name cannot be found, the function returns nil.
-func (c *SunvoxChannel) ModuleByName(moduleName string) *SunvoxModule {
+func (c *Channel) ModuleByName(moduleName string) *Module {
 	id := findModule(c.Index, moduleName)
 	if id < 0 {
 		return nil
 	}
-	return &SunvoxModule{
+	return &Module{
 		Channel: c,
 		Index:   int(id),
 	}
@@ -1532,14 +1655,14 @@ func (c *SunvoxChannel) ModuleByName(moduleName string) *SunvoxModule {
 
 // ForEachModule iterates through all modules in the project to execute a given function (forEach()) for
 // each module. If the function returns false, the function will stop iteration.
-func (s *SunvoxChannel) ForEachModule(forEach func(module *SunvoxModule) bool) error {
+func (c *Channel) ForEachModule(forEach func(module *Module) bool) error {
 	modCount := 0
-	maxModCount, err := s.ModuleCount()
+	maxModCount, err := c.ModuleCount()
 	if err != nil {
 		return err
 	}
 	for i := 0; i < maxModCount; i++ {
-		mod := s.ModuleByIndex(i)
+		mod := c.ModuleByIndex(i)
 		if mod == nil {
 			continue
 		}
@@ -1552,16 +1675,16 @@ func (s *SunvoxChannel) ForEachModule(forEach func(module *SunvoxModule) bool) e
 }
 
 // ModuleCount returns the number of modules in the project.
-// If the SunvoxChannel is unable to execute the function for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// If the Channel is unable to execute the function for whatever reason, the function returns an
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (c *SunvoxChannel) ModuleCount() (int, error) {
+func (c *Channel) ModuleCount() (int, error) {
 
 	// number of module slots, not number of modules, as modules take up slots when created and deleted
 	slotCount := getNumberOfModuleSlots(c.Index)
 
 	if slotCount < 0 {
-		return 0, errors.New(fmt.Sprintf("error getting module count for SunvoxChannel index %d; error code %d", c.Index, slotCount))
+		return 0, errors.New(fmt.Sprintf("error getting module count for Channel index %d; error code %d", c.Index, slotCount))
 	}
 
 	moduleCount := 0
@@ -1578,14 +1701,14 @@ func (c *SunvoxChannel) ModuleCount() (int, error) {
 
 // ModuleByIndex returns a module by the given index - this can be hexadecimal (e.g. 0x1a) to match
 // the module's index in Sunvox.
-func (c *SunvoxChannel) ModuleByIndex(moduleIndex int) *SunvoxModule {
+func (c *Channel) ModuleByIndex(moduleIndex int) *Module {
 
 	if moduleIndex < 0 {
 		return nil
 	}
 
 	if flags := getModuleFlags(c.Index, moduleIndex); flags >= 0 && (flags&ModuleFlagExists > 0) {
-		return &SunvoxModule{
+		return &Module{
 			Channel: c,
 			Index:   moduleIndex,
 		}
@@ -1594,9 +1717,9 @@ func (c *SunvoxChannel) ModuleByIndex(moduleIndex int) *SunvoxModule {
 	return nil
 }
 
-// OutputModule returns the output module for the SunvoxChannel.
-func (c *SunvoxChannel) OutputModule() *SunvoxModule {
-	return &SunvoxModule{
+// OutputModule returns the output module for the Channel.
+func (c *Channel) OutputModule() *Module {
+	return &Module{
 		Channel: c,
 		Index:   0, // Output is index 0
 	}
@@ -1604,9 +1727,9 @@ func (c *SunvoxChannel) OutputModule() *SunvoxModule {
 
 // SetBPM sets the BPM for playback in the channel to the desired BPM (cast down to integers), with a minimum of 32 BPM.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (c *SunvoxChannel) SetBPM(bpm float32) error {
+func (c *Channel) SetBPM(bpm float32) error {
 	if bpm < 0x0020 {
 		bpm = 0x0020
 	}
@@ -1614,15 +1737,15 @@ func (c *SunvoxChannel) SetBPM(bpm float32) error {
 }
 
 // BPM returns the beats per minute for the song in the channel as a float32 for easy speed multiplication.
-func (c *SunvoxChannel) BPM() float32 {
+func (c *Channel) BPM() float32 {
 	return float32(getSongBPM(c.Index))
 }
 
 // SetTPL sets the TPL (ticks per line) for the project. The maximum value is 1F (31).
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (c *SunvoxChannel) SetTPL(tpl int) error {
+func (c *Channel) SetTPL(tpl int) error {
 	if tpl > 0x001F {
 		tpl = 0x001F
 	}
@@ -1630,44 +1753,44 @@ func (c *SunvoxChannel) SetTPL(tpl int) error {
 }
 
 // TPL returns the ticks per line for the song in the channel.
-func (c *SunvoxChannel) TPL() int {
+func (c *Channel) TPL() int {
 	return int(getSongTPL(c.Index))
 }
 
 // TPM returns the number of ticks per minute of the project in the channel.
-func (c *SunvoxChannel) TPM() float32 {
+func (c *Channel) TPM() float32 {
 	// In Sunvox, 1 beat = 24 ticks
 	return c.BPM() * 24
 }
 
 // LPM returns the number of lines per minute of the project in the channel.
-func (c *SunvoxChannel) LPM() float32 {
+func (c *Channel) LPM() float32 {
 	// In Sunvox, 1 beat = 24 ticks
 	return c.TPM() / float32(c.TPL())
 }
 
-// SunvoxModule represents a module connected to other modules in a Sunvox project.
-type SunvoxModule struct {
-	Channel *SunvoxChannel
+// Module represents a module connected to other modules in a Sunvox project.
+type Module struct {
+	Channel *Channel
 	Index   int
 }
 
 // Name is the name of the module in the project.
-func (m *SunvoxModule) Name() string {
+func (m *Module) Name() string {
 	return getModuleName(m.Channel.Index, m.Index)
 }
 
-// IsValid returns if the SunvoxModule is valid / exists.
-func (m *SunvoxModule) IsValid() bool {
+// IsValid returns if the Module is valid / exists.
+func (m *Module) IsValid() bool {
 	flags := getModuleFlags(m.Channel.Index, m.Index)
 	return flags >= 0 && (flags&ModuleFlagExists > 0)
 }
 
 // Flags returns the flags set on the given module as a int32 flag set.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) Flags() (int32, error) {
+func (m *Module) Flags() (int32, error) {
 	flags := getModuleFlags(m.Channel.Index, m.Index)
 	if flags < 0 {
 		return 0, errors.New(fmt.Sprintf("error retrieving flags for module %d of name %s in channel %d; error code %d", m.Index, m.Name(), m.Channel.Index))
@@ -1677,9 +1800,9 @@ func (m *SunvoxModule) Flags() (int32, error) {
 
 // Sets the bypass, solo, and mute values for the module. Note that this works only for instruments, not effects.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) SetBSM(bypass, solo, mute bool) error {
+func (m *Module) SetBSM(bypass, solo, mute bool) error {
 	bsm := 0
 	if bypass {
 		bsm += 256
@@ -1695,9 +1818,9 @@ func (m *SunvoxModule) SetBSM(bypass, solo, mute bool) error {
 
 // ControllerValue returns the value associated with the control index - for hexadecimal, you can precede the value with "0x".
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) ControllerValue(ctrlNum int) (int, error) {
+func (m *Module) ControllerValue(ctrlNum int) (int, error) {
 	if ctrlNum <= 0 {
 		return 0, errors.New(fmt.Sprintf("error getting controller value; controllers 0 and below don't exist"))
 	}
@@ -1710,9 +1833,9 @@ func (m *SunvoxModule) ControllerValue(ctrlNum int) (int, error) {
 
 // ControllerName returns the name associated with the control index - for hexadecimal, you can precede the value with "0x".
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) ControllerName(ctrlNum int) (string, error) {
+func (m *Module) ControllerName(ctrlNum int) (string, error) {
 	if ctrlNum <= 0 {
 		return "", errors.New(fmt.Sprintf("error getting controller name; controllers 0 and below don't exist"))
 	}
@@ -1722,9 +1845,9 @@ func (m *SunvoxModule) ControllerName(ctrlNum int) (string, error) {
 // ControllerMinimum returns the minimum value in the range associated with the control index -
 // for hexadecimal, you can precede the value with "0x".
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) ControllerMinimum(ctrlNum int) (int, error) {
+func (m *Module) ControllerMinimum(ctrlNum int) (int, error) {
 	if ctrlNum <= 0 {
 		return 0, errors.New(fmt.Sprintf("error getting controller minimum value; controllers 0 and below don't exist"))
 	}
@@ -1738,9 +1861,9 @@ func (m *SunvoxModule) ControllerMinimum(ctrlNum int) (int, error) {
 // ControllerMaximum returns the maximum value in the range associated with the control index -
 // for hexadecimal, you can precede the value with "0x".
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) ControllerMaximum(ctrlNum int) (int, error) {
+func (m *Module) ControllerMaximum(ctrlNum int) (int, error) {
 	if ctrlNum <= 0 {
 		return 0, errors.New(fmt.Sprintf("error getting controller maximum value; controllers 0 and below don't exist"))
 	}
@@ -1758,7 +1881,7 @@ func (m *SunvoxModule) ControllerMaximum(ctrlNum int) (int, error) {
 // The value should be the logical value from Sunvox for the controller specified, not 0 - 8000.
 // Controller #3 for an Analog Generator, panning, ranges from -128 to 128; to set this to 50% right would be:
 // channel.ModuleByName("Analog generator").SetControlValue(3, 64)
-func (m *SunvoxModule) SetControllerValue(ctrlNum, value int) error {
+func (m *Module) SetControllerValue(ctrlNum, value int) error {
 	if ctrlNum <= 0 {
 		return errors.New(fmt.Sprintf("error setting control; controllers 0 and below don't exist"))
 	}
@@ -1770,9 +1893,9 @@ func (m *SunvoxModule) SetControllerValue(ctrlNum, value int) error {
 
 // Connect connects a Module to a specified other Module.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) Connect(dest *SunvoxModule) error {
+func (m *Module) Connect(dest *Module) error {
 
 	if dest == nil {
 		return errors.New(fmt.Sprintf("error connecting module %d (source) to destination module; it is nil", m.Index))
@@ -1795,9 +1918,9 @@ func (m *SunvoxModule) Connect(dest *SunvoxModule) error {
 
 // Disconnect disconnects a Module from a specified other Module.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) Disconnect(dest *SunvoxModule) error {
+func (m *Module) Disconnect(dest *Module) error {
 
 	if dest == nil {
 		return errors.New(fmt.Sprintf("error disconnecting module %d (source) from destination module; it is nil", m.Index))
@@ -1819,7 +1942,7 @@ func (m *SunvoxModule) Disconnect(dest *SunvoxModule) error {
 }
 
 // Finetune returns the finetune value of the Module.
-func (m *SunvoxModule) Finetune() uint32 {
+func (m *Module) Finetune() uint32 {
 	f := getModuleFinetuneRelativeNote(m.Channel.Index, m.Index)
 	finetune := f >> 16 & 0xFFFF
 	if finetune&0x8000 > 0 {
@@ -1829,7 +1952,7 @@ func (m *SunvoxModule) Finetune() uint32 {
 }
 
 // RelativeNote returns the relative note value for the module.
-func (m *SunvoxModule) RelativeNote() uint32 {
+func (m *Module) RelativeNote() uint32 {
 	f := getModuleFinetuneRelativeNote(m.Channel.Index, m.Index)
 	relnote := f & 0xFFFF
 	if relnote&0x8000 > 0 {
@@ -1841,9 +1964,9 @@ func (m *SunvoxModule) RelativeNote() uint32 {
 // SetFinetune sets the finetune value for the module (with the default being 0).
 // The value can range from -256 to 256.
 // If the function is unable to execute for whatever reason, it will return an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) SetFinetune(finetune int) error {
+func (m *Module) SetFinetune(finetune int) error {
 	err := setModuleFinetune(m.Channel.Index, m.Index, finetune)
 	if err > 0 {
 		return errors.New(fmt.Sprintf("error setting finetune for module %d value %d; error code %d", m.Index, finetune, err))
@@ -1853,9 +1976,9 @@ func (m *SunvoxModule) SetFinetune(finetune int) error {
 
 // SetRelativeNote sets the relative note value for the module (with the default being 0).
 // If the function is unable to execute for whatever reason, it will return an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (m *SunvoxModule) SetRelativeNote(relativeNote int) error {
+func (m *Module) SetRelativeNote(relativeNote int) error {
 	err := setModuleRelativeNote(m.Channel.Index, m.Index, relativeNote)
 	if err > 0 {
 		return errors.New(fmt.Sprintf("error setting finetune for module %d value %d; error code %d", m.Index, relativeNote, err))
@@ -1863,8 +1986,8 @@ func (m *SunvoxModule) SetRelativeNote(relativeNote int) error {
 	return nil
 }
 
-// SunvoxPatternNoteData represents note data for one line for one track in a pattern's note data.
-type SunvoxPatternNoteData struct {
+// PatternNoteData represents note data for one line for one track in a pattern's note data.
+type PatternNoteData struct {
 	Note            uint8
 	Velocity        uint8
 	Module          uint16
@@ -1872,23 +1995,23 @@ type SunvoxPatternNoteData struct {
 	ControllerValue uint16
 }
 
-// SunvoxPatternData represents note data for all lines for all tracks in a pattern's note data.
-type SunvoxPatternData struct {
+// PatternData represents note data for all lines for all tracks in a pattern's note data.
+type PatternData struct {
 	trackCount int
-	Data       []SunvoxPatternNoteData
+	Data       []PatternNoteData
 }
 
 // LineCount returns the number of lines in the pattern data.
-func (s SunvoxPatternData) LineCount() int {
+func (s PatternData) LineCount() int {
 	return len(s.Data) / s.trackCount
 }
 
 // TrackCount returns the number of tracks in the pattern data.
-func (s SunvoxPatternData) TrackCount() int {
+func (s PatternData) TrackCount() int {
 	return s.trackCount
 }
 
-func (s SunvoxPatternData) noteData(trackNum, lineNum int) (*SunvoxPatternNoteData, error) {
+func (s PatternData) noteData(trackNum, lineNum int) (*PatternNoteData, error) {
 	i := trackNum + (lineNum * s.trackCount)
 	if i < 0 || i > len(s.Data) {
 		return nil, errors.New("track number %d or line number %d outside of the range of the pattern")
@@ -1899,9 +2022,9 @@ func (s SunvoxPatternData) noteData(trackNum, lineNum int) (*SunvoxPatternNoteDa
 // Note returns the note of the track and line given, from hexadecimal.
 // C5 is 61.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) Note(trackNum, lineNum int) (uint8, error) {
+func (s PatternData) Note(trackNum, lineNum int) (uint8, error) {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return 0, err
@@ -1913,9 +2036,9 @@ func (s SunvoxPatternData) Note(trackNum, lineNum int) (uint8, error) {
 // You can use the NoteCommand constants for special note types.
 // C5 is 61.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) SetNote(trackNum, lineNum int, noteValue uint8) error {
+func (s PatternData) SetNote(trackNum, lineNum int, noteValue uint8) error {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return err
@@ -1926,9 +2049,9 @@ func (s SunvoxPatternData) SetNote(trackNum, lineNum int, noteValue uint8) error
 
 // Velocity returns the velocity of the given note data, ranging from 0-129 (with 0 being the default volume level).
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) Velocity(trackNum, lineNum int) (uint8, error) {
+func (s PatternData) Velocity(trackNum, lineNum int) (uint8, error) {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return 0, err
@@ -1938,9 +2061,9 @@ func (s SunvoxPatternData) Velocity(trackNum, lineNum int) (uint8, error) {
 
 // SetVelocity sets the velocity of the given note data, ranging from 0-129 (with 0 being the default volume level).
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) SetVelocity(trackNum, lineNum int, velocity uint8) error {
+func (s PatternData) SetVelocity(trackNum, lineNum int, velocity uint8) error {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return err
@@ -1951,9 +2074,9 @@ func (s SunvoxPatternData) SetVelocity(trackNum, lineNum int, velocity uint8) er
 
 // Module returns the module number of the given note data for the track and line provided.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) Module(trackNum, lineNum int) (uint16, error) {
+func (s PatternData) Module(trackNum, lineNum int) (uint16, error) {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return 0, err
@@ -1963,9 +2086,9 @@ func (s SunvoxPatternData) Module(trackNum, lineNum int) (uint16, error) {
 
 // SetModule sets the module number of the given note data to the value given.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) SetModule(trackNum, lineNum int, moduleNumber uint16) error {
+func (s PatternData) SetModule(trackNum, lineNum int, moduleNumber uint16) error {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return err
@@ -1976,9 +2099,9 @@ func (s SunvoxPatternData) SetModule(trackNum, lineNum int, moduleNumber uint16)
 
 // Controller returns the specified controller index for the given note data for the track and line provided.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) Controller(trackNum, lineNum int) (uint16, error) {
+func (s PatternData) Controller(trackNum, lineNum int) (uint16, error) {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return 0, err
@@ -1988,9 +2111,9 @@ func (s SunvoxPatternData) Controller(trackNum, lineNum int) (uint16, error) {
 
 // SetController sets the specified controller index for the given note data for the track and line provided.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) SetController(trackNum, lineNum int, controllerNumber uint16) error {
+func (s PatternData) SetController(trackNum, lineNum int, controllerNumber uint16) error {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return err
@@ -2001,9 +2124,9 @@ func (s SunvoxPatternData) SetController(trackNum, lineNum int, controllerNumber
 
 // ControllerValue returns the controller value (XXYY) for the given note data for the track and line provided.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) ControllerValue(trackNum, lineNum int) (uint16, error) {
+func (s PatternData) ControllerValue(trackNum, lineNum int) (uint16, error) {
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
 		return 0, err
@@ -2013,9 +2136,9 @@ func (s SunvoxPatternData) ControllerValue(trackNum, lineNum int) (uint16, error
 
 // SetControllerValue sets the controller value (XXYY) for the given note data for the track and line provided.
 // If the function is unable to execute for whatever reason, the function returns an
-// error code (and, if the SunvoxEngine is initialized in debug mode (which is the default), the engine
+// error code (and, if the Engine is initialized in debug mode (which is the default), the engine
 // will print exactly what the error might be).
-func (s SunvoxPatternData) SetControllerValue(trackNum, lineNum int, value uint16) error {
+func (s PatternData) SetControllerValue(trackNum, lineNum int, value uint16) error {
 	// TODO: Add a hexadecimal converter, a XX vs YY variant, etc.
 	note, err := s.noteData(trackNum, lineNum)
 	if err != nil {
